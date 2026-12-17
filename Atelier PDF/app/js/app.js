@@ -1334,7 +1334,71 @@ function drag(e, v, a, mode, onClick, handle) {
       const o = sub(TL, rot([0, h], r)); Object.assign(a, { w: r2(w), h: r2(h), x: r2(o[0]), y: r2(o[1]) });
     }
     drawAnnots(v);
-  }, () => { if (v.guides) { v.guides = null; drawAnnots(v); } if (!moved && onClick) onClick(); });
+  }, ev => {
+    if (v.guides) { v.guides = null; drawAnnots(v); }
+    if (!moved && onClick) onClick();
+    const tv = moved && mode === 'move' && ev?.type === 'pointerup' ? pageAt(ev) : null;
+    if (tv && tv !== v) moveToPage(ev, v, tv, group, [], 0, 0, dup);   // lâché sur une autre page
+  });
+}
+// Page affichée sous le pointeur
+function pageAt(ev) {
+  for (const w of V.values()) { const r = w.el.getBoundingClientRect(); if (ev.clientX >= r.left && ev.clientX <= r.right && ev.clientY >= r.top && ev.clientY <= r.bottom) return w; }
+  return null;
+}
+// Lâcher sur une autre page : les ajouts y passent (même endroit sous le pointeur) ; les textes d'origine du PDF y
+// deviennent des textes modifiables (police, taille, couleur, espacement repris) et sont retirés de leur page, sauf pour
+// une copie (Alt). Les formes et images du PDF ne changent pas de page : elles reviennent à leur place.
+// annots : déjà déplacés sur la page de départ ; items : éléments du PDF, à décaler de (dx, dy). Une seule étape d'annulation.
+async function moveToPage(ev, v, tv, annots, items, dx, dy, dup) {
+  const p = v.p, q = tv.p, Ps = toPdf(ev, v), Pt = toPdf(ev, tv), tx = Pt[0] - Ps[0], ty = Pt[1] - Ps[1];
+  for (const a of annots) { shiftAnnot(a, tx, ty); const k = p.annots.indexOf(a); if (k >= 0) p.annots.splice(k, 1); q.annots.push(a); }
+  const texts = items.length ? await textOfItems(v, items) : [], made = [];
+  let next = p.vedits;
+  for (const t of texts) {
+    const pf = await pdfFontOf(v, t.it), { ink } = sampleColors(v, t.it);
+    const a = { id: uid(), type: 'text', x: r2(t.x + dx + tx), y: r2(t.y + dy + ty), r: 0, text: t.text, size: Math.round(t.fs * 10) / 10,
+      font: pf.font, bold: pf.bold, italic: pf.italic, color: ink, ...(t.ls ? { ls: t.ls } : {}), ...(pf.psName ? { psName: pf.psName } : {}) };
+    q.annots.push(a); made.push(a);
+    if (!dup) for (const sh of t.items) { next = sh.copyId ? withEdit(next, sh, null) : withEdit(next, sh, { del: true }); setVm(p, vKey(sh), { gid: null, locked: null }); }
+  }
+  const left = items.length - texts.reduce((n, t) => n + t.items.length, 0);
+  p.vedits = next; pruneGroups(p); pruneGroups(q);
+  v.vghost = null; v.vcrops = null; S.vsel = null;
+  if (items.length) refreshView(v);
+  drawAnnots(v); setTool('select');
+  setSelection(tv, [...annots, ...made].map(a => a.id), []);
+  renderComments();
+  const n = S.pages.indexOf(q) + 1;
+  if (!annots.length && !made.length) return toast("Les formes et images d'origine du PDF ne peuvent pas changer de page : elles sont restées à leur place.", 5000);
+  toast(`Déplacé sur la page ${n}${made.length ? ' (textes du PDF devenus des textes modifiables)' : ''}.${left ? ` Les formes et images d'origine du PDF sont restées à leur place.` : ''}`, left ? 6000 : 3000);
+}
+// Texte d'éléments du PDF sélectionnés, morceau par morceau : { text, x, y (ligne de base), fs, ls, it (texte lu par pdf.js), items }
+async function textOfItems(v, items) {
+  const keys = new Set(items.filter(s => s.kind === 'text').map(vKey)), out = [];
+  if (!keys.size) return out;
+  const tx = await ensureText(v), all = vList(v).filter(s => s.kind === 'text').map(sh => ({ sh, b: vBox(v.p, sh) }));
+  for (const it of tx) {
+    if (it.ocr || Math.abs(it.r) > 0.5) continue;
+    const inIt = b => b.x0 >= it.x - 1 && b.x1 <= it.x + it.w + 1 && b.y0 < it.y + it.fs * 0.6 && b.y1 > it.y + it.fs * 0.2;
+    const here = all.filter(o => inIt(o.b)).sort((a, b) => a.b.x0 - b.b.x0), mine = here.filter(o => keys.has(vKey(o.sh)));
+    if (!mine.length) continue;
+    mine.forEach(o => keys.delete(vKey(o.sh)));
+    const chars = [...it.str.replace(/\s+/g, '')], fs = it.fs;
+    let text, x = it.x, ls = 0;
+    if (mine.length === here.length) { const sp = spacedText(v, it); text = sp ? sp.text : it.str; ls = sp?.ls || 0; }   // tout le morceau
+    else if (here.length === chars.length) {   // une lettre par élément (PDF imprimé par Chromium) : les lettres choisies
+      const gaps = here.slice(1).map((o, k) => o.b.x0 - here[k].b.x1), med = [...gaps].sort((a, b) => a - b)[gaps.length >> 1] || 0;
+      const pick = here.map((o, k) => mine.includes(o) ? k : -1).filter(k => k >= 0);
+      text = pick.map((k, j) => (j && gaps[k - 1] > med + fs * 0.15 ? ' ' : '') + chars[k]).join('');
+      x = here[pick[0]].b.x0; ls = /^(\S\s){2,}\S/.test(it.str) ? Math.round(Math.max(-0.2, Math.min(1, med / fs)) * 1000) / 1000 : 0;
+    } else {   // plusieurs lettres par élément : la part du texte couverte, en proportion de la largeur
+      const u0 = Math.min(...mine.map(o => o.b.x0)), u1 = Math.max(...mine.map(o => o.b.x1)), n = it.str.length;
+      text = it.str.slice(Math.max(0, Math.round((u0 - it.x) / it.w * n)), Math.round((u1 - it.x) / it.w * n)).trim(); x = u0;
+    }
+    if (text) out.push({ text, x, y: it.y, fs, ls, it, items: mine.map(o => o.sh) });
+  }
+  return out;
 }
 // Remet un élément à la position d'un autre (sans toucher à son identifiant ni à son contenu)
 function placeLike(g, o) {
@@ -1480,9 +1544,11 @@ function groupMove(e, v, el, onClick) {
     v.vghost = items.length ? items.map(sh => ({ sh, m: at(sh) })) : null;
     drawAnnots(v);
   };
-  const end = () => {
+  const end = ev => {
     el.removeEventListener('pointermove', move); el.removeEventListener('pointerup', end); el.removeEventListener('pointercancel', end);
     if (!moved) return onClick?.();
+    const tv = ev.type === 'pointerup' ? pageAt(ev) : null;
+    if (tv && tv !== v) return moveToPage(ev, v, tv, annots, items, dx, dy, dup);   // lâché sur une autre page
     let next = p.vedits, keys = [];
     for (const sh of items) {
       if (dup) {   // la copie reprend la couleur de l'élément copié
